@@ -1,0 +1,9 @@
+Package: com.wcglass.wechatglass
+Name: WeChatGlass 液态玻璃底栏
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: 微信液态玻璃悬浮底栏 + 弹出面板 (设置 > 液态玻璃)
+Maintainer: wcglass
+Author: wcglass
+Section: Tweaks
+Depends: mobilesubstrate
