@@ -416,7 +416,8 @@ static NSArray<NSDictionary *> *WCGItems(void) {
         @[ @{@"t":@"启用液态玻璃底栏", @"k":@"WCG_on", @"type":@"sw", @"d":@YES},
            @{@"t":@"启用弹出面板(点中间头像)", @"k":@"WCG_panel", @"type":@"sw", @"d":@YES},
            @{@"t":@"使用系统液态玻璃(iOS 26)", @"k":@"WCG_glass", @"type":@"sw", @"d":@YES},
-           @{@"t":@"启动时显示加载提示", @"k":@"WCG_debug", @"type":@"sw", @"d":@YES} ],
+           @{@"t":@"设置/插件管理页显示悬浮入口", @"k":@"WCG_pill", @"type":@"sw", @"d":@YES},
+           @{@"t":@"显示加载/诊断提示", @"k":@"WCG_debug", @"type":@"sw", @"d":@YES} ],
         @[ @{@"t":@"中间图标", @"k":@"WCG_avatar", @"type":@"seg"},
            @{@"t":@"选择自选头像图片…", @"type":@"act"} ],
         @[ @{@"t":@"底栏高度", @"k":@"WCG_h", @"type":@"sl", @"min":@50, @"max":@80, @"d":@58},
@@ -498,8 +499,7 @@ static __weak UITabBarController *gTBC;
 static BOOL gTabFound = NO;
 
 static BOOL WCGIsMain(UITabBarController *t) {
-    NSString *n = NSStringFromClass([t class]);
-    return [n containsString:@"TabBarController"] && ![n hasPrefix:@"UI"] && t.viewControllers.count >= 3;
+    return [t isKindOfClass:[UITabBarController class]] && t.viewControllers.count >= 3;
 }
 
 static void WCGPushSettings(UITabBarController *t) {
@@ -630,10 +630,11 @@ static void WCGRefresh(UITabBarController *t, BOOL anim) {
 }
 %end
 
-#pragma mark - 诊断提示 / 兜底入口
+#pragma mark - 诊断提示 / 入口
 
-static __weak UIViewController *gPrimaryVC;   // 主入口(WCTableViewManager)成功的设置页
-static const void *kFbKey = &kFbKey;
+static __weak UIViewController *gPrimaryVC;   // 主入口成功的页面
+static UIView *gPill;
+static const void *kAddedKey = &kAddedKey;
 
 static UIWindow *WCGKeyWindow(void) {
     for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
@@ -649,102 +650,232 @@ static void WCGToast(NSString *msg) {
     l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium]; l.textColor = [UIColor whiteColor];
     l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.78];
     l.layer.cornerRadius = 14; l.clipsToBounds = YES;
-    CGSize sz = [l sizeThatFits:CGSizeMake(w.bounds.size.width - 80, 200)];
+    CGSize sz = [l sizeThatFits:CGSizeMake(w.bounds.size.width - 80, 300)];
     l.frame = CGRectMake((w.bounds.size.width - sz.width - 28) / 2, w.safeAreaInsets.top + 10, sz.width + 28, sz.height + 18);
     [w addSubview:l];
     [UIView animateWithDuration:0.4 delay:5 options:0 animations:^{ l.alpha = 0; } completion:^(BOOL f) { [l removeFromSuperview]; }];
 }
-static UITableView *WCGFindTable(UIView *v) {
-    if ([v isKindOfClass:[UITableView class]]) return (UITableView *)v;
-    for (UIView *c in v.subviews) { UITableView *t = WCGFindTable(c); if (t) return t; }
+
+// ---- 找底栏控制器(不依赖类名/hook 是否被调用) ----
+static UITabBarController *WCGFindTab(UIViewController *vc, int d) {
+    if (!vc || d > 6) return nil;
+    if (WCGIsMain((UITabBarController *)vc)) return (UITabBarController *)vc;
+    for (UIViewController *c in vc.childViewControllers) { UITabBarController *r = WCGFindTab(c, d + 1); if (r) return r; }
+    return vc.presentedViewController ? WCGFindTab(vc.presentedViewController, d + 1) : nil;
+}
+static UITabBarController *WCGFindTabAnywhere(void) {
+    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+            UITabBarController *t = WCGFindTab(w.rootViewController, 0);
+            if (t) return t;
+        }
+    }
     return nil;
 }
-// 兜底: 不依赖微信的 WCTableViewManager, 直接在"设置"页的 tableView 顶部加一行
-static void WCGInjectFallbackEntry(UIViewController *vc) {
-    if (!vc.isViewLoaded || [vc isKindOfClass:[WCGSettingsVC class]]) return;
-    NSString *cn = NSStringFromClass([vc class]);
-    NSString *title = vc.title ?: vc.navigationItem.title;
-    BOOL isSettings = [cn isEqualToString:@"NewSettingViewController"] || [title isEqualToString:@"设置"] || [title isEqualToString:@"Settings"];
-    if (!isSettings || vc.navigationController == nil) return;
-    if (gPrimaryVC == vc || objc_getAssociatedObject(vc, kFbKey)) return;
-    UITableView *tv = WCGFindTable(vc.view);
-    if (!tv) return;
-    objc_setAssociatedObject(vc, kFbKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+static void WCGTick(void) {
+    if (!WCGBool(@"WCG_on", YES)) return;
+    UITabBarController *t = WCGFindTabAnywhere();
+    if (!t) return;
+    WCGBar *bar = objc_getAssociatedObject(t, kBarKey);
+    BOOL show = WCGShouldShow(t);
+    BOOL need = !bar || !bar.superview || bar.tabCount != (NSInteger)t.viewControllers.count
+        || bar.selectedTab != (NSInteger)t.selectedIndex || ((bar.alpha > 0.5) != show) || t.tabBar.alpha > 0.01;
+    if (need) WCGRefresh(t, YES);
+}
 
-    CGFloat w = tv.bounds.size.width, h = 56;
-    UIView *old = tv.tableHeaderView;
-    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, h + 12 + (old ? old.frame.size.height : 0))];
-    UIControl *row = [[UIControl alloc] initWithFrame:CGRectMake(0, 12, w, h)];
-    row.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, w - 60, h)];
-    l.text = @"液态玻璃"; l.font = [UIFont systemFontOfSize:17];
-    UIImageView *ar = [[UIImageView alloc] initWithImage:WCGSym(@"chevron.right", 13)];
-    ar.tintColor = [UIColor tertiaryLabelColor]; ar.frame = CGRectMake(w - 32, (h - 16) / 2, 16, 16); ar.contentMode = UIViewContentModeCenter;
-    [row addSubview:l]; [row addSubview:ar];
-    __weak UIViewController *wvc = vc;
-    [row addAction:[UIAction actionWithHandler:^(UIAction *a) {
-        [wvc.navigationController pushViewController:[[WCGSettingsVC alloc] init] animated:YES];
-    }] forControlEvents:UIControlEventTouchUpInside];
-    [box addSubview:row];
-    if (old) { old.frame = CGRectMake(0, h + 12, w, old.frame.size.height); [box addSubview:old]; }
-    tv.tableHeaderView = box;
+// ---- 当前最上层的 UINavigationController ----
+static UINavigationController *WCGTopNav(void) {
+    UIViewController *v = WCGKeyWindow().rootViewController;
+    UINavigationController *nav = nil;
+    for (int i = 0; i < 12 && v; i++) {
+        if (v.presentedViewController) { v = v.presentedViewController; continue; }
+        if ([v isKindOfClass:[UITabBarController class]]) { v = ((UITabBarController *)v).selectedViewController; continue; }
+        if ([v isKindOfClass:[UINavigationController class]]) {
+            nav = (UINavigationController *)v;
+            UIViewController *t = nav.topViewController;
+            if (t.presentedViewController) { v = t.presentedViewController; continue; }
+            break;
+        }
+        if (v.childViewControllers.count) { v = v.childViewControllers.lastObject; continue; }
+        break;
+    }
+    return nav;
+}
+static void WCGOpenPluginSettings(void) {
+    UINavigationController *nav = WCGTopNav();
+    if (!nav || [nav.topViewController isKindOfClass:[WCGSettingsVC class]]) return;
+    [nav pushViewController:[[WCGSettingsVC alloc] init] animated:YES];
+}
+
+// ---- 悬浮入口(设置页 / 插件管理页都显示, 不依赖微信表格内部实现) ----
+@interface WCGHelper : NSObject
+@end
+@implementation WCGHelper
++ (void)tap { WCGOpenPluginSettings(); }
++ (void)pan:(UIPanGestureRecognizer *)g {
+    UIView *v = g.view; CGPoint t = [g translationInView:v.superview];
+    v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
+    [g setTranslation:CGPointZero inView:v.superview];
+}
+@end
+
+static void WCGShowPill(UIWindow *w) {
+    if (!w || !WCGBool(@"WCG_pill", YES)) return;
+    if (gPill && gPill.superview == w) { [w bringSubviewToFront:gPill]; return; }
+    [gPill removeFromSuperview];
+    UIVisualEffectView *g = WCGMakeGlass(19);
+    g.frame = CGRectMake(0, 0, 150, 38);
+    UILabel *l = [[UILabel alloc] initWithFrame:g.bounds];
+    l.text = @"✦ 液态玻璃设置"; l.textAlignment = NSTextAlignmentCenter;
+    l.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium]; l.textColor = [UIColor labelColor];
+    [g.contentView addSubview:l];
+    g.center = CGPointMake(w.bounds.size.width / 2, w.bounds.size.height - w.safeAreaInsets.bottom - 48);
+    [g addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:[WCGHelper class] action:@selector(tap)]];
+    [g addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:[WCGHelper class] action:@selector(pan:)]];
+    [w addSubview:g];
+    gPill = g;
+}
+
+// 识别页面: 1=设置  2=插件管理  (类名 / 标题 / 顶部导航文字, 三种方式)
+static NSInteger WCGScan(UIView *v, UIWindow *w, int d) {
+    if (d > 9 || v.hidden || v.alpha < 0.05) return 0;
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text;
+        BOOL a = [t isEqualToString:@"设置"], b = [t isEqualToString:@"插件管理"];
+        if (a || b) {
+            CGRect r = [v convertRect:v.bounds toView:w];
+            CGFloat mx = CGRectGetMidX(r), W = w.bounds.size.width;
+            if (r.origin.y > 20 && r.origin.y < 130 && mx > W * 0.25 && mx < W * 0.75) return a ? 1 : 2;
+        }
+    }
+    for (UIView *s in v.subviews) { NSInteger k = WCGScan(s, w, d + 1); if (k) return k; }
+    return 0;
+}
+static NSInteger WCGPageKind(UIViewController *vc) {
+    if ([vc isKindOfClass:[WCGSettingsVC class]]) return 0;
+    NSString *cn = NSStringFromClass([vc class]);
+    NSString *t = vc.title ?: vc.navigationItem.title;
+    if ([cn isEqualToString:@"NewSettingViewController"] || [t isEqualToString:@"设置"]) return 1;
+    if ([t containsString:@"插件管理"] || [cn containsString:@"PluginManage"] || [cn containsString:@"PluginMgr"]) return 2;
+    UIWindow *w = vc.view.window;
+    return w ? WCGScan(w, w, 0) : 0;
+}
+
+// ---- 表格行入口(走微信自己的 WCTableViewManager, 自动适配方法签名) ----
+static id WCGMakeCell(SEL action, id target, NSString *title) {
+    Class cm = NSClassFromString(@"WCTableViewNormalCellManager");
+    if (!cm) return nil;
+    unsigned n = 0; Method *ms = class_copyMethodList(object_getClass(cm), &n);
+    NSString *best = nil;
+    for (unsigned i = 0; i < n; i++) {
+        NSString *nm = NSStringFromSelector(method_getName(ms[i]));
+        if ([nm hasPrefix:@"normalCellForSel:target:title:"] && (!best || nm.length < best.length)) best = nm;
+    }
+    free(ms);
+    if (!best) return nil;
+    SEL sel = NSSelectorFromString(best);
+    NSMethodSignature *sig = [cm methodSignatureForSelector:sel];
+    if (!sig) return nil;
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    inv.target = cm; inv.selector = sel;
+    [inv setArgument:&action atIndex:2];
+    [inv setArgument:&target atIndex:3];
+    [inv setArgument:&title atIndex:4];
+    NSArray *parts = [best componentsSeparatedByString:@":"];
+    for (NSUInteger j = 3; j + 1 < parts.count; j++) {
+        NSString *label = parts[j];
+        const char *enc = [sig getArgumentTypeAtIndex:j + 2];
+        if (enc[0] == '@') { id v = [label isEqualToString:@"rightValue"] ? @"" : nil; [inv setArgument:&v atIndex:j + 2]; }
+        else {
+            NSUInteger sz = 0; NSGetSizeAndAlignment(enc, &sz, NULL);
+            void *buf = calloc(1, MAX(sz, 8));
+            if ([label hasPrefix:@"accessoryType"]) *(char *)buf = 1;
+            [inv setArgument:buf atIndex:j + 2]; free(buf);
+        }
+    }
+    [inv invoke];
+    __unsafe_unretained id r = nil;
+    [inv getReturnValue:&r];
+    return r;
+}
+static BOOL WCGAddEntryViaManager(id vc, BOOL force) {
+    if (!force && objc_getAssociatedObject(vc, kAddedKey)) return NO;
+    Ivar iv = class_getInstanceVariable([vc class], "m_tableViewInfo");
+    id info = iv ? object_getIvar(vc, iv) : nil;
+    Class secC = NSClassFromString(@"WCTableViewSectionManager");
+    if (!info || !secC) return NO;
+    SEL act = NSSelectorFromString(@"wcg_openSettings");
+    if (![vc respondsToSelector:act]) {
+        IMP imp = imp_implementationWithBlock(^(id s) {
+            UINavigationController *nv = ((UIViewController *)s).navigationController;
+            if (nv) [nv pushViewController:[[WCGSettingsVC alloc] init] animated:YES];
+        });
+        class_addMethod([vc class], act, imp, "v@:");
+    }
+    id sec = ((id (*)(Class, SEL))objc_msgSend)(secC, NSSelectorFromString(@"defaultSection"));
+    id cell = WCGMakeCell(act, vc, @"液态玻璃");
+    if (!sec || !cell) return NO;
+    ((void (*)(id, SEL, id))objc_msgSend)(sec, NSSelectorFromString(@"addCell:"), cell);
+    ((void (*)(id, SEL, id, unsigned int))objc_msgSend)(info, NSSelectorFromString(@"insertSection:At:"), sec, 0);
+    id tv = ((id (*)(id, SEL))objc_msgSend)(info, NSSelectorFromString(@"getTableView"));
+    if ([tv respondsToSelector:@selector(reloadData)]) [tv reloadData];
+    objc_setAssociatedObject(vc, kAddedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return YES;
+}
+
+static void WCGEvaluatePage(UIViewController *vc, BOOL retry) {
+    if (!vc.isViewLoaded || !vc.view.window) return;
+    if ([vc isKindOfClass:[UINavigationController class]] || [vc isKindOfClass:[UITabBarController class]]) return;
+    UINavigationController *nav = vc.navigationController;
+    if (nav && nav.topViewController != vc) return;
+    if ([vc isKindOfClass:[WCGSettingsVC class]]) { [gPill removeFromSuperview]; return; }
+    NSInteger k = nav ? WCGPageKind(vc) : 0;
+    if (k > 0) {
+        WCGShowPill(vc.view.window);
+        BOOL rowOK = (gPrimaryVC == vc) || WCGAddEntryViaManager(vc, NO);
+        static int cnt;
+        if (cnt < 3 && WCGBool(@"WCG_debug", YES)) {
+            cnt++;
+            WCGToast([NSString stringWithFormat:@"WeChatGlass 识别到「%@」页\n类:%@\n表格行入口:%@ · 悬浮入口:已显示",
+                      k == 1 ? @"设置" : @"插件管理", NSStringFromClass([vc class]), rowOK ? @"成功" : @"失败"]);
+        }
+    } else {
+        [gPill removeFromSuperview];
+        if (retry) {
+            __weak UIViewController *wv = vc;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (wv) WCGEvaluatePage(wv, NO);
+            });
+        }
+    }
 }
 
 %hook UIViewController
-- (void)viewDidAppear:(BOOL)a { %orig; WCGInjectFallbackEntry(self); }
+- (void)viewDidAppear:(BOOL)a { %orig; WCGEvaluatePage(self, YES); }
 %end
 
 #pragma mark - Settings entry (我 > 设置 > 液态玻璃)
 
-@interface MMTableViewInfo : NSObject
-- (id)getTableView;
-- (void)insertSection:(id)s At:(unsigned int)i;
-@end
-@interface WCTableViewSectionManager : NSObject
-+ (id)defaultSection;
-- (void)addCell:(id)c;
-@end
-@interface WCTableViewNormalCellManager : NSObject
-+ (id)normalCellForSel:(SEL)sel target:(id)t title:(id)title accessoryType:(long long)a;
-+ (id)normalCellForSel:(SEL)sel target:(id)t title:(id)title rightValue:(id)rv accessoryType:(long long)a;
-@end
 @interface NewSettingViewController : UIViewController
 @end
 
 %hook NewSettingViewController
 - (void)reloadTableData {
     %orig;
-    Ivar iv = class_getInstanceVariable([self class], "m_tableViewInfo");
-    id info = iv ? object_getIvar(self, iv) : nil;
-    if (!info) return;
-    id sec = [%c(WCTableViewSectionManager) defaultSection];
-    Class cm = %c(WCTableViewNormalCellManager);
-    id cell = nil;
-    SEL s4 = @selector(normalCellForSel:target:title:rightValue:accessoryType:);
-    SEL s3 = @selector(normalCellForSel:target:title:accessoryType:);
-    if ([cm respondsToSelector:s4]) cell = [cm normalCellForSel:@selector(wcg_openSettings) target:self title:@"液态玻璃" rightValue:@"" accessoryType:1];
-    else if ([cm respondsToSelector:s3]) cell = [cm normalCellForSel:@selector(wcg_openSettings) target:self title:@"液态玻璃" accessoryType:1];
-    if (!cell) return;
-    [sec addCell:cell];
-    [info insertSection:sec At:0];
-    gPrimaryVC = self;
-    id tv = [info getTableView];
-    if ([tv respondsToSelector:@selector(reloadData)]) [tv reloadData];
-}
-%new
-- (void)wcg_openSettings {
-    WCGSettingsVC *vc = [[WCGSettingsVC alloc] init];
-    [self.navigationController pushViewController:vc animated:YES];
+    if (WCGAddEntryViaManager(self, YES)) gPrimaryVC = self;
 }
 %end
 
 %ctor {
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
         static BOOL shown; if (shown) return; shown = YES;
+        [NSTimer scheduledTimerWithTimeInterval:0.4 repeats:YES block:^(NSTimer *t) { WCGTick(); }];
         if (!WCGBool(@"WCG_debug", YES)) return;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            WCGToast([NSString stringWithFormat:@"WeChatGlass 已加载\n底栏接管:%@   设置页类:%@\n底栏中间头像长按 = 打开插件设置",
-                      gTabFound ? @"成功" : @"未找到", NSClassFromString(@"NewSettingViewController") ? @"存在" : @"不存在"]);
+            UIViewController *root = WCGKeyWindow().rootViewController;
+            WCGToast([NSString stringWithFormat:@"WeChatGlass 已加载\n底栏接管:%@\n根控制器:%@\n长按底栏中间头像 = 打开插件设置",
+                      gTabFound ? @"成功" : @"未找到", NSStringFromClass([root class])]);
         });
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:kAvatarChanged object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
